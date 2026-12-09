@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.engines.balance_engine import calculate_balances
+from app.engines.balance_engine import calculate_balances, detect_low_balance_episodes
 from app.engines.emi_engine import detect_emis
 from app.engines.foir_engine import calculate_foir
 from app.engines.income_engine import analyze_income
@@ -52,6 +52,33 @@ def test_full_month_balance_period_is_reliable():
     assert result["status"] == "RELIABLE"
     assert result["monthly_amb"][0]["days_observed"] == 31
     assert result["monthly_amb"][0]["is_partial_period"] is False
+
+
+def test_low_balance_episodes_group_consecutive_days_not_raw_days():
+    rows = [
+        transaction("2025-01-01", "Opening", credit="500", balance="500"),
+        transaction("2025-01-02", "Groceries", debit="100", balance="400"),
+        transaction("2025-01-03", "Salary", credit="5000", balance="5000"),
+        transaction("2025-01-10", "Rent", debit="4500", balance="500"),
+        transaction("2025-01-12", "Bills", debit="200", balance="300"),
+    ]
+    daily_balances = calculate_balances(rows)["daily_balances"]
+    episodes = detect_low_balance_episodes(daily_balances, Decimal("1000"))
+    assert len(episodes) == 2
+    assert episodes[0] == {"start_date": "2025-01-01", "end_date": "2025-01-02", "day_count": 2, "minimum_balance": "400"}
+    assert episodes[1]["start_date"] == "2025-01-10"
+    assert episodes[1]["end_date"] == "2025-01-12"
+    assert episodes[1]["day_count"] == 3
+    assert episodes[1]["minimum_balance"] == "300"
+
+
+def test_low_balance_episodes_empty_when_balance_never_dips():
+    rows = [
+        transaction("2025-01-01", "Opening", credit="10000", balance="10000"),
+        transaction("2025-01-05", "Groceries", debit="500", balance="9500"),
+    ]
+    daily_balances = calculate_balances(rows)["daily_balances"]
+    assert detect_low_balance_episodes(daily_balances, Decimal("1000")) == []
 
 
 def test_recurring_salary_is_estimated_but_transfers_are_excluded():

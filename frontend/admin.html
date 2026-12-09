@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin console — Bank Statement Analyzer</title>
+  <style>
+    :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#14251f;background:#f4f7f5}
+    *{box-sizing:border-box}body{margin:0}header{background:#102e27;color:#f5fbf7;padding:24px max(24px,calc((100vw - 1100px)/2));display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+    h1{font-size:22px;margin:0}header a{color:#b5cfc2;text-decoration:none;font-size:13px}header a:hover{text-decoration:underline}
+    .subtitle{color:#b5cfc2;margin-top:6px;font-size:14px;flex-basis:100%}
+    main{max-width:1100px;margin:28px auto;padding:0 20px}.card{background:white;border:1px solid #e2eae5;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 5px 22px #1e3d2c08}
+    h2{font-size:17px;margin:0 0 14px}h3{font-size:14px;margin:18px 0 10px}
+    button.link{background:none;border:none;color:#176c50;font-weight:650;cursor:pointer;padding:0;font-size:inherit;text-decoration:underline}
+    button.back{background:#fff;border:1px solid #d5e0d9;border-radius:8px;padding:8px 13px;cursor:pointer;margin-bottom:14px;font-weight:650;color:#365749}
+    .table-wrap{overflow:auto;max-height:520px}table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{text-align:left;padding:10px;border-bottom:1px solid #edf1ee;white-space:nowrap}th{position:sticky;top:0;background:#f7faf8;color:#607369}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#344a3f;background:#f7faf8;padding:14px;border-radius:8px;max-height:350px;overflow:auto}
+    .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:14px}.metric{border:1px solid #e5ece7;border-radius:10px;padding:15px}
+    .metric span{display:block;color:#687d72;font-size:12px}.metric strong{display:block;font-size:20px;margin-top:7px;overflow-wrap:anywhere}
+    .severity{border-radius:999px;padding:4px 9px;background:#edf3ef;color:#405b4e;font-size:11px;font-weight:700;display:inline-block}
+    .severity.high{background:#fbe9e7;color:#9b3028}.severity.medium{background:#fff3d9;color:#795711}.severity.low{background:#e4f3e9;color:#1f6e42}
+    .flag-list{display:grid;gap:12px}.flag{border:1px solid #e5ece7;border-radius:10px;padding:15px}
+    .flag-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .flag p{margin:10px 0;color:#52675c;font-size:13px;line-height:1.5}
+    .empty-state{padding:18px;border:1px dashed #d5e0d9;border-radius:9px;color:#607369;font-size:13px}
+    .notice{font-size:13px;color:#607369;margin-top:10px}.error{color:#a63737}
+    [hidden]{display:none!important}
+    @media(max-width:600px){header{padding:18px 20px}.card{padding:15px}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Admin console</h1>
+    <a href="/">&larr; Back to analyzer</a>
+    <div class="subtitle">All accounts, statements, and credit-risk scores stored in this database. No login — anyone who can reach this page can see every account's data; see ARCHITECTURE.md for why.</div>
+  </header>
+  <main>
+    <section id="notice-section" class="card hidden"><div id="notice" class="notice"></div></section>
+
+    <section id="accounts-view">
+      <section class="card">
+        <h2>Accounts (<span id="accounts-count">0</span>)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account number</th><th>Statements</th><th>Last statement</th><th>Latest risk tier</th><th>Latest score</th><th>First seen</th></tr></thead>
+            <tbody id="accounts-rows"></tbody>
+          </table>
+        </div>
+        <div id="accounts-empty" class="empty-state hidden">No accounts yet. Upload a statement from the analyzer to see it here.</div>
+      </section>
+    </section>
+
+    <section id="account-view" hidden>
+      <button class="back" id="back-to-accounts" type="button">&larr; All accounts</button>
+      <section class="card">
+        <h2 id="account-heading"></h2>
+        <div id="account-metrics" class="metrics"></div>
+      </section>
+      <section class="card">
+        <h3>Statements</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Uploaded</th><th>Filename</th><th>Transactions</th><th>Total credits</th><th>Total debits</th><th>Risk flags</th><th>Low-balance episodes</th><th></th></tr></thead>
+            <tbody id="statements-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="statement-view" hidden>
+      <button class="back" id="back-to-account" type="button">&larr; Back to account</button>
+      <section class="card">
+        <h2>Credit risk assessment</h2>
+        <div id="statement-credit-assessment"></div>
+      </section>
+      <section class="card">
+        <h2>Statement summary</h2>
+        <div id="statement-metrics" class="metrics"></div>
+      </section>
+      <section class="card">
+        <h3>Low-balance episodes</h3>
+        <div id="statement-low-balance" class="flag-list"></div>
+      </section>
+      <section class="card">
+        <h3>Risk flags</h3>
+        <div id="statement-risk-flags" class="flag-list"></div>
+      </section>
+      <section class="card">
+        <h3>Transactions</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Date</th><th>Description</th><th>Debit</th><th>Credit</th><th>Balance</th><th>Category</th></tr></thead>
+            <tbody id="statement-transactions"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="card">
+        <h3>Income sources</h3><pre id="statement-income"></pre>
+        <h3>Loan obligations</h3><pre id="statement-loans"></pre>
+      </section>
+    </section>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    function show(message, error = false) {
+      $("notice-section").classList.remove("hidden");
+      $("notice").textContent = message;
+      $("notice").className = error ? "notice error" : "notice";
+    }
+    function money(value) {
+      if (value === null || value === undefined) return "—";
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(Number(value));
+    }
+    function cell(value) {
+      const td = document.createElement("td");
+      td.textContent = value === null || value === undefined ? "—" : String(value);
+      return td;
+    }
+    function metric(label, value) {
+      const article = document.createElement("article");
+      article.className = "metric";
+      const name = document.createElement("span");
+      name.textContent = label;
+      const result = document.createElement("strong");
+      result.textContent = value;
+      article.append(name, result);
+      return article;
+    }
+    function severityBadge(text) {
+      const span = document.createElement("span");
+      span.className = `severity ${String(text || "").toLowerCase()}`;
+      span.textContent = text || "Unspecified";
+      return span;
+    }
+    function showView(name) {
+      $("accounts-view").hidden = name !== "accounts";
+      $("account-view").hidden = name !== "account";
+      $("statement-view").hidden = name !== "statement";
+    }
+    async function fetchJson(url) {
+      const response = await fetch(url);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${response.status})`);
+      }
+      return response.json();
+    }
+    async function loadAccounts() {
+      try {
+        const data = await fetchJson("/api/v1/accounts?page_size=200");
+        $("accounts-count").textContent = data.total ?? data.items.length;
+        const body = $("accounts-rows");
+        body.replaceChildren();
+        $("accounts-empty").classList.toggle("hidden", data.items.length > 0);
+        for (const account of data.items) {
+          const tr = document.createElement("tr");
+          const linkCell = document.createElement("td");
+          const link = document.createElement("button");
+          link.className = "link";
+          link.type = "button";
+          link.textContent = account.account_number;
+          link.addEventListener("click", () => openAccount(account.account_number));
+          linkCell.append(link);
+          const tierCell = document.createElement("td");
+          if (account.latest_risk_tier) tierCell.append(severityBadge(account.latest_risk_tier));
+          else tierCell.textContent = "—";
+          tr.append(
+            linkCell,
+            cell(account.total_statements),
+            cell(account.last_statement_at ? new Date(account.last_statement_at).toLocaleString() : null),
+            tierCell,
+            cell(account.latest_credit_score === null || account.latest_credit_score === undefined ? null : `${account.latest_credit_score}/100`),
+            cell(account.first_seen_at ? new Date(account.first_seen_at).toLocaleDateString() : null)
+          );
+          body.append(tr);
+        }
+      } catch (error) {
+        show(error.message, true);
+      }
+    }
+    async function openAccount(accountNumber) {
+      try {
+        const data = await fetchJson(`/api/v1/accounts/${encodeURIComponent(accountNumber)}`);
+        $("account-heading").textContent = `Account ${data.account.account_number}`;
+        $("account-metrics").replaceChildren(
+          metric("Total statements", String(data.account.total_statements)),
+          metric("Latest risk tier", data.account.latest_risk_tier || "Not assessed"),
+          metric("Latest credit score", data.account.latest_credit_score === null || data.account.latest_credit_score === undefined ? "Not assessed" : `${data.account.latest_credit_score}/100`),
+          metric("Last statement", data.account.last_statement_at ? new Date(data.account.last_statement_at).toLocaleString() : "—")
+        );
+        const body = $("statements-rows");
+        body.replaceChildren();
+        for (const statement of data.statements) {
+          const tr = document.createElement("tr");
+          const linkCell = document.createElement("td");
+          const link = document.createElement("button");
+          link.className = "link";
+          link.type = "button";
+          link.textContent = "View";
+          link.addEventListener("click", () => openStatement(statement.id));
+          linkCell.append(link);
+          tr.append(
+            cell(statement.uploaded_at ? new Date(statement.uploaded_at).toLocaleString() : null),
+            cell(statement.original_filename),
+            cell(statement.transaction_count),
+            cell(money(statement.total_credits)),
+            cell(money(statement.total_debits)),
+            cell(statement.risk_flag_count),
+            cell(statement.low_balance_episode_count),
+            linkCell
+          );
+          body.append(tr);
+        }
+        showView("account");
+      } catch (error) {
+        show(error.message, true);
+      }
+    }
+    function renderCreditAssessment(assessment) {
+      const container = $("statement-credit-assessment");
+      container.replaceChildren();
+      if (!assessment || assessment.status !== "ASSESSED") {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "Not enough statement history to compute a credit-risk tier.";
+        container.append(empty);
+        return;
+      }
+      const heading = document.createElement("div");
+      heading.className = "flag-heading";
+      const title = document.createElement("strong");
+      title.textContent = `Risk tier: ${assessment.risk_tier}`;
+      const badge = severityBadge(assessment.risk_tier);
+      badge.textContent = `${assessment.risk_tier} · score ${assessment.score}/100`;
+      heading.append(title, badge);
+      container.append(heading);
+      const factorList = document.createElement("div");
+      factorList.className = "flag-list";
+      factorList.style.marginTop = "12px";
+      for (const factor of assessment.factors || []) {
+        const row = document.createElement("div");
+        row.className = "flag";
+        const p = document.createElement("p");
+        p.textContent = `[${factor.signal}] ${factor.detail}`;
+        row.append(p);
+        factorList.append(row);
+      }
+      container.append(factorList);
+      if (assessment.ai_conclusion_text) {
+        const ai = document.createElement("p");
+        ai.textContent = `AI conclusion (${assessment.ai_conclusion_model || "Gemini"}): ${assessment.ai_conclusion_text}`;
+        container.append(ai);
+      }
+    }
+    function renderFlagList(containerId, items, describe) {
+      const container = $(containerId);
+      container.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "None recorded for this statement.";
+        container.append(empty);
+        return;
+      }
+      for (const item of items) {
+        const article = document.createElement("article");
+        article.className = "flag";
+        article.append(describe(item));
+        container.append(article);
+      }
+    }
+    async function openStatement(statementId) {
+      try {
+        const data = await fetchJson(`/api/v1/statements/${statementId}`);
+        renderCreditAssessment(data.credit_assessment);
+        $("statement-metrics").replaceChildren(
+          metric("Transactions", String(data.statement.transaction_count)),
+          metric("Total credits", money(data.statement.total_credits)),
+          metric("Total debits", money(data.statement.total_debits)),
+          metric("Average balance", money(data.statement.average_monthly_balance)),
+          metric("Balance data", data.statement.balance_status || "—"),
+          metric("Recurring income", money(data.statement.recurring_monthly_income)),
+          metric("Observed EMI", money(data.statement.observed_monthly_emi)),
+          metric("Observed FOIR", data.statement.observed_foir_percent === null ? "Unavailable" : `${Number(data.statement.observed_foir_percent).toFixed(1)}%`)
+        );
+        renderFlagList("statement-low-balance", data.low_balance_episodes, episode => {
+          const p = document.createElement("p");
+          p.textContent = `${episode.start_date} to ${episode.end_date} (${episode.day_count} day${episode.day_count === 1 ? "" : "s"}), minimum balance ${money(episode.minimum_balance)}`;
+          return p;
+        });
+        renderFlagList("statement-risk-flags", data.risk_flags, flag => {
+          const wrap = document.createElement("div");
+          const heading = document.createElement("div");
+          heading.className = "flag-heading";
+          const title = document.createElement("strong");
+          title.textContent = String(flag.flag_type || "Risk flag").replaceAll("_", " ");
+          heading.append(title, severityBadge(flag.severity));
+          const description = document.createElement("p");
+          description.textContent = flag.description || "";
+          wrap.append(heading, description);
+          return wrap;
+        });
+        const body = $("statement-transactions");
+        body.replaceChildren();
+        for (const row of data.transactions) {
+          const tr = document.createElement("tr");
+          tr.append(
+            cell(row.transaction_date),
+            cell(row.description),
+            cell(money(row.debit)),
+            cell(money(row.credit)),
+            cell(money(row.closing_balance)),
+            cell(row.category)
+          );
+          body.append(tr);
+        }
+        $("statement-income").textContent = JSON.stringify(data.income_sources, null, 2);
+        $("statement-loans").textContent = JSON.stringify(data.loan_obligations, null, 2);
+        showView("statement");
+      } catch (error) {
+        show(error.message, true);
+      }
+    }
+    $("back-to-accounts").addEventListener("click", () => showView("accounts"));
+    $("back-to-account").addEventListener("click", () => showView("account"));
+    loadAccounts();
+  </script>
+</body>
+</html>

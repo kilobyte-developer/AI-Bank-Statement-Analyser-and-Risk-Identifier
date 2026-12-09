@@ -6,8 +6,9 @@
   <title>Bank Statement Analyzer</title>
   <style>
     :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#14251f;background:#f4f7f5}
-    *{box-sizing:border-box}body{margin:0}header{background:#102e27;color:#f5fbf7;padding:24px max(24px,calc((100vw - 1060px)/2))}
-    h1{font-size:22px;margin:0}.subtitle{color:#b5cfc2;margin-top:6px;font-size:14px}
+    *{box-sizing:border-box}body{margin:0}header{background:#102e27;color:#f5fbf7;padding:24px max(24px,calc((100vw - 1060px)/2));display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+    h1{font-size:22px;margin:0}header a{color:#b5cfc2;text-decoration:none;font-size:13px}header a:hover{text-decoration:underline}
+    .subtitle{color:#b5cfc2;margin-top:6px;font-size:14px;flex-basis:100%}
     main{max-width:1060px;margin:28px auto;padding:0 20px}.card{background:white;border:1px solid #e2eae5;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 5px 22px #1e3d2c08}
     .upload{display:flex;align-items:center;gap:12px;flex-wrap:wrap}input,button{font:inherit;border:1px solid #d5e0d9;border-radius:8px;padding:11px 13px;background:white}
     button{background:#176c50;color:white;border-color:#176c50;font-weight:650;cursor:pointer}button:disabled{opacity:.6;cursor:wait}
@@ -42,15 +43,17 @@
 <body>
   <header>
     <h1>Bank Statement Analyzer</h1>
+    <a href="/admin">Admin console</a>
     <div class="subtitle">Upload a CSV, Excel, or PDF statement to see your financial summary.</div>
   </header>
   <main>
     <section class="card">
       <form id="upload-form" class="upload">
+        <input id="account-number" type="text" required pattern="[A-Za-z0-9]{4,34}" maxlength="34" placeholder="Bank account number" aria-label="Bank account number">
         <input id="file" type="file" accept=".csv,.xlsx,.pdf" required aria-label="Choose a CSV, Excel, or PDF statement">
         <button id="analyze" type="submit">Analyze statement</button>
       </form>
-      <div class="hint">CSV, .xlsx, and PDF files only. Your file is analyzed for this session and is not saved.</div>
+      <div class="hint">CSV, .xlsx, and PDF files only. Statements are saved under the account number you enter — see the Admin console to browse everything stored. There is no login: anyone who enters an account number can view or add to its data.</div>
       <div id="notice" class="notice" role="status"></div>
     </section>
     <section id="results" class="hidden">
@@ -96,6 +99,11 @@
           <h2>Risk flags</h2>
           <p class="classification-note">These are rule-based observations for review, not proof of fraud or wrongdoing. Open a flag to see the evidence used.</p>
           <div id="risks" class="flag-list"></div>
+        </section>
+        <section class="card">
+          <h2>Low-balance episodes</h2>
+          <p class="classification-note">Each entry is one distinct dip below the configured threshold (consecutive low-balance days are grouped into a single episode), not a raw day count.</p>
+          <div id="low-balance-episodes" class="flag-list"></div>
         </section>
         <section class="card">
           <h2>Gemini AI-flagged unusual transactions</h2>
@@ -194,6 +202,33 @@
       event.preventDefault();
       activateTab(tabs[nextIndex], true);
     });
+    function renderLowBalanceEpisodes(episodes) {
+      const container = $("low-balance-episodes");
+      container.replaceChildren();
+      if (!episodes.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "Balance never dipped below the configured threshold in this statement.";
+        container.append(empty);
+        return;
+      }
+      for (const episode of episodes) {
+        const article = document.createElement("article");
+        article.className = "flag";
+        const heading = document.createElement("div");
+        heading.className = "flag-heading";
+        const title = document.createElement("strong");
+        title.textContent = `${episode.start_date} to ${episode.end_date}`;
+        const days = document.createElement("span");
+        days.className = "severity medium";
+        days.textContent = `${episode.day_count} day${episode.day_count === 1 ? "" : "s"}`;
+        heading.append(title, days);
+        const description = document.createElement("p");
+        description.textContent = `Minimum balance during this dip: ${money(episode.minimum_balance)}.`;
+        article.append(heading, description);
+        container.append(article);
+      }
+    }
     function renderRiskFlags(flags) {
       const container = $("risks");
       container.replaceChildren();
@@ -384,7 +419,7 @@
         : "Gemini's suggested labels are optional. Financial calculations and risk flags are produced separately by the app.";
     }
     function showResults(data) {
-      $("filename").textContent = `${data.filename} · ${data.transaction_count} transactions`;
+      $("filename").textContent = `${data.filename} · ${data.transaction_count} transactions · account ${data.account_number}`;
       const summary = data.summary;
       const classifications = data.transactions.filter(row => row.classification_source === "GEMINI");
       const metrics = [
@@ -398,6 +433,7 @@
         ["Normal credit range", moneyRange(data.analysis.transaction_profile?.credit)],
         ["Normal debit range", moneyRange(data.analysis.transaction_profile?.debit)],
         ["Credit risk tier", summary.risk_tier || "Not assessed"],
+        ["Low-balance episodes", String(summary.low_balance_episode_count ?? 0)],
         ["AI-flagged unusual transactions", String(summary.ai_unusual_transaction_count ?? 0)]
       ];
       $("metrics").replaceChildren(...metrics.map(([label, value]) => metric(label, value)));
@@ -434,6 +470,7 @@
       $("balance").textContent = JSON.stringify(data.analysis.balances, null, 2);
       $("foir").textContent = JSON.stringify({ emi: data.analysis.emi, foir: data.foir }, null, 2);
       renderRiskFlags(data.analysis.risks || []);
+      renderLowBalanceEpisodes(data.analysis.low_balance_episodes || []);
       renderUnusualTransactions(data);
       renderClassifications(data);
       renderCreditAssessment(data);
@@ -461,8 +498,11 @@
     $("upload-form").addEventListener("submit", async event => {
       event.preventDefault();
       const file = $("file").files[0];
+      const accountNumber = $("account-number").value.trim();
+      if (!accountNumber) return show("Enter a bank account number first.", true);
       if (!file) return show("Choose a CSV, Excel, or PDF file first.", true);
       const formData = new FormData();
+      formData.append("account_number", accountNumber);
       formData.append("file", file);
       $("analyze").disabled = true;
       $("results").classList.add("hidden");

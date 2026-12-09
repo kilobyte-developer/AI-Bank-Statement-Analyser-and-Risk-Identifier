@@ -100,3 +100,27 @@ def calculate_balances(transactions: list[dict], threshold: Decimal = Decimal("1
         "period": {"from": first.isoformat(), "to": last.isoformat()},
         "warnings": warnings,
     }
+
+
+def detect_low_balance_episodes(daily_balances: list[dict], threshold: Decimal = Decimal("1000")) -> list[dict]:
+    """Groups consecutive low-balance days (from calculate_balances' gap-free
+    daily_balances) into episodes, so "how many times did this account go low"
+    counts distinct dips rather than raw days below the threshold."""
+    episodes = []
+    current = None
+    for row in daily_balances:
+        balance = _money(row.get("balance"))
+        day = row.get("date")
+        if balance is not None and balance < threshold:
+            if current is None:
+                current = {"start_date": day, "end_date": day, "day_count": 1, "minimum_balance": balance}
+            else:
+                current["end_date"] = day
+                current["day_count"] += 1
+                current["minimum_balance"] = min(current["minimum_balance"], balance)
+        elif current is not None:
+            episodes.append(current)
+            current = None
+    if current is not None:
+        episodes.append(current)
+    return [{**episode, "minimum_balance": str(episode["minimum_balance"])} for episode in episodes]

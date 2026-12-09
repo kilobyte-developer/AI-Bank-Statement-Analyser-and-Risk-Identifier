@@ -1,21 +1,18 @@
 import logging
-from datetime import date, datetime, timezone
+import re
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from statistics import median, quantiles
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-import httpx
 from postgrest.exceptions import APIError
-from pydantic import BaseModel, Field, field_validator
-from storage3.exceptions import StorageException
 
 from app.core.config import get_settings
-from app.core.security import AuthenticatedUser, require_user
-from app.engines.balance_engine import calculate_balances
+from app.engines.balance_engine import calculate_balances, detect_low_balance_episodes
 from app.engines.emi_engine import detect_emis
 from app.engines.foir_engine import calculate_foir
 from app.engines.income_engine import analyze_income
@@ -23,36 +20,29 @@ from app.engines.risk_engine import detect_risks
 from app.engines.trust_engine import assess_creditworthiness
 from app.services.document_extractor import extract_document
 from app.services.gemini_service import GeminiService
-from app.services.supabase_store import get_supabase, get_transactions, statement_for_user
+from app.services.supabase_store import get_account_or_404, get_statement_or_404, get_supabase
 from app.services.transaction_parser import parse_statement
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 settings = get_settings()
-app = FastAPI(title="AI Bank Statement Analyzer", version="0.1.0")
+app = FastAPI(title="AI Bank Statement Analyzer", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.allowed_origins.split(",") if origin.strip()],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-
-class FoirRequest(BaseModel):
-    proposed_emi: Decimal = Field(default=Decimal(0), ge=0)
+_ACCOUNT_NUMBER_PATTERN = re.compile(r"^[A-Za-z0-9]{4,34}$")
 
 
-class CategoryCorrection(BaseModel):
-    category: str = Field(min_length=1, max_length=60)
-    subcategory: str | None = Field(default=None, max_length=80)
-
-    @field_validator("category")
-    @classmethod
-    def category_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Category must contain non-whitespace characters")
-        return value
+def _normalize_account_number(raw: str) -> str:
+    value = (raw or "").strip()
+    if not _ACCOUNT_NUMBER_PATTERN.match(value):
+        raise HTTPException(status_code=422, detail="Account number must be 4-34 letters/digits, with no spaces or symbols")
+    return value
 
 
 def _validate_upload(filename: str, content_type: str, content: bytes) -> None:
@@ -99,17 +89,19 @@ def _amount_profile(amounts: list[Decimal]) -> dict:
 
 
 async def _build_analysis(statement_id: str, transactions: list[dict]) -> dict:
-    balance = calculate_balances(transactions, Decimal(str(settings.low_balance_threshold)))
+    threshold = Decimal(str(settings.low_balance_threshold))
+    balance = calculate_balances(transactions, threshold)
     income = analyze_income(transactions)
     emi = detect_emis(transactions)
     risks = detect_risks(
         statement_id,
         transactions,
         balance.get("daily_balances"),
-        Decimal(str(settings.low_balance_threshold)),
+        threshold,
         settings.risk_sudden_multiplier,
         settings.risk_sudden_minimum,
     )
+    low_balance_episodes = detect_low_balance_episodes(balance.get("daily_balances", []), threshold)
     flows = {}
     for row in transactions:
         month = str(row.get("transaction_date") or "")[:7]
@@ -133,6 +125,7 @@ async def _build_analysis(statement_id: str, transactions: list[dict]) -> dict:
         "risks": risks,
         "monthly_cashflow": monthly_cashflow,
         "transaction_profile": transaction_profile,
+        "low_balance_episodes": low_balance_episodes,
     }
 
 
@@ -141,169 +134,147 @@ def _insert_many(table: str, rows: list[dict]) -> None:
         get_supabase().table(table).insert(rows).execute()
 
 
-async def _persist_analysis(statement_id: str, filename: str, transactions: list[dict], analysis: dict) -> None:
+def _persist_statement(
+    account_number: str,
+    statement_id: str,
+    filename: str,
+    transaction_rows: list[dict],
+    analysis: dict,
+    foir: dict,
+    credit_assessment: dict,
+    ai_assistance: dict,
+) -> None:
     supabase = get_supabase()
-    recurring_ids = {
-        transaction_id
-        for source in analysis["income"]["recurring_sources"]
-        for transaction_id in source["transaction_ids"]
-    }
-    recurring_ids.update(
-        transaction_id
-        for obligation in analysis["emi"]["obligations"]
-        for transaction_id in obligation["transaction_ids"]
-    )
-    if recurring_ids:
-        supabase.table("transactions").update({"is_recurring_candidate": True}).eq(
-            "statement_id", statement_id
-        ).in_("id", list(recurring_ids)).execute()
-    _insert_many(
-        "daily_balances",
-        [
-            {"statement_id": statement_id, "balance_date": row["date"], "closing_balance": row["balance"]}
-            for row in analysis["balances"]["daily_balances"]
-        ],
-    )
-    _insert_many(
-        "income_sources",
-        [
+    try:
+        supabase.table("accounts").upsert({"account_number": account_number}, on_conflict="account_number").execute()
+        credits = sum((Decimal(row["credit"]) for row in transaction_rows), Decimal(0))
+        debits = sum((Decimal(row["debit"]) for row in transaction_rows), Decimal(0))
+        supabase.table("bank_statements").insert(
             {
-                "statement_id": statement_id,
-                "source_type": source["source_type"],
-                "description_key": source["description_key"],
-                "average_amount": source["average_amount"],
-                "confidence": source["consistency_ratio"],
-                "evidence": source,
+                "id": statement_id,
+                "account_number": account_number,
+                "original_filename": filename,
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                "transaction_count": len(transaction_rows),
+                "analysis_period_start": transaction_rows[0]["transaction_date"],
+                "analysis_period_end": transaction_rows[-1]["transaction_date"],
+                "status": "COMPLETED",
+                "total_credits": str(credits),
+                "total_debits": str(debits),
+                "average_monthly_balance": analysis["balances"]["overall_average_balance"],
+                "balance_status": analysis["balances"]["status"],
+                "recurring_monthly_income": analysis["income"].get("recurring_monthly_income"),
+                "observed_monthly_emi": analysis["emi"].get("estimated_monthly_emi"),
+                "observed_foir_percent": foir.get("observed_foir_percent"),
+                "risk_flag_count": len(analysis["risks"]),
+                "low_balance_episode_count": len(analysis["low_balance_episodes"]),
+                "ai_short_report": ai_assistance.get("short_report"),
+                "ai_short_report_status": ai_assistance.get("short_report_status"),
+                "ai_model": ai_assistance.get("model") if ai_assistance.get("status") == "AVAILABLE" else None,
             }
-            for source in analysis["income"]["recurring_sources"]
-        ],
-    )
-    _insert_many(
-        "loan_obligations",
-        [
-            {
-                "statement_id": statement_id,
-                "lender_name": item["lender_name"],
-                "estimated_monthly_emi": item["estimated_monthly_emi"],
-                "confidence": item["confidence"],
-                "status": "OBSERVED",
-                "evidence": item,
-            }
-            for item in analysis["emi"]["obligations"]
-        ],
-    )
-    _insert_many("risk_flags", analysis["risks"])
-    cashflow_by_month = {item["month"]: item for item in analysis["monthly_cashflow"]}
-    monthly_rows = []
-    for item in analysis["balances"]["monthly_amb"]:
-        monthly_rows.append({
-            "statement_id": statement_id,
-            "month": f'{item["month"]}-01',
-            "monthly_amb": item["amb"],
-            "metrics": {
-                "days_observed": item["days_observed"],
-                "days_in_month": item["days_in_month"],
-                "is_partial_period": item["is_partial_period"],
-                **cashflow_by_month.get(item["month"], {}),
-            },
-        })
-    _insert_many("monthly_metrics", monthly_rows)
-    observed_foir = calculate_foir(
-        analysis["income"]["recurring_monthly_income"],
-        analysis["emi"]["estimated_monthly_emi"],
-    )
-    methods = sorted({row["extraction_method"] for row in transactions})
-    report = {
-        "statement_information": {"statement_id": statement_id, "original_filename": filename},
-        "analysis_period": {
-            "from": transactions[0]["transaction_date"],
-            "to": transactions[-1]["transaction_date"],
-        },
-        "data_extraction_quality": {
-            "transactions_extracted": len(transactions),
-            "extraction_methods": methods,
-            "unclassified_transactions": sum(row.get("category") == "UNKNOWN" for row in transactions),
-            "transactions_with_unclassified_amount": sum(row.get("unclassified_amount") is not None for row in transactions),
-            "balance_status": analysis["balances"]["status"],
-        },
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "verified_calculations": {
-            "balance": analysis["balances"],
-            "income": {key: value for key, value in analysis["income"].items() if key != "classified_credits"},
-            "emi": analysis["emi"],
-            "monthly_credit_debit_summary": analysis["monthly_cashflow"],
-            "observed_foir": observed_foir,
-        },
-        "detected_patterns": analysis["risks"],
-        "data_quality_warnings": [
-            *analysis["balances"]["warnings"],
-            *analysis["income"]["warnings"],
-            *analysis["emi"]["warnings"],
-        ],
-        "ai_interpretations": None,
-        "unverified_observations": [
-            "Observed loan obligations may not represent the user's complete debt exposure."
-        ],
-    }
-    gemini = GeminiService()
-    total_credits = sum((Decimal(str(row.get("credit") or 0)) for row in transactions), Decimal(0))
-    total_debits = sum((Decimal(str(row.get("debit") or 0)) for row in transactions), Decimal(0))
-    unusual_transactions = await gemini.detect_unusual_transactions(
-        [
-            {
-                "index": index,
-                "date": row["transaction_date"],
-                "description": row["description"],
-                "debit": row["debit"],
-                "credit": row["credit"],
-                "closing_balance": row.get("closing_balance"),
-            }
-            for index, row in enumerate(transactions)
-        ],
-        {"total_credits": str(total_credits), "total_debits": str(total_debits), "transaction_count": len(transactions)},
-    )
-    unusual_transaction_payload = [
-        {
-            "transaction_id": transactions[item.index]["id"],
-            "transaction_date": transactions[item.index]["transaction_date"],
-            "description": transactions[item.index]["description"],
-            "debit": transactions[item.index]["debit"],
-            "credit": transactions[item.index]["credit"],
-            "severity": item.severity,
-            "reason": item.reason,
-            "confidence": item.confidence,
-            "source": "GEMINI_AI_ADVISORY",
-        }
-        for item in (unusual_transactions or [])
-    ]
-    narrative = await gemini.explain(
-        {
-            "average_balance": analysis["balances"].get("overall_average_balance"),
-            "monthly_income": analysis["income"].get("recurring_monthly_income"),
-            "observed_monthly_emi": analysis["emi"].get("estimated_monthly_emi"),
-            "risk_flags": [
-                {
-                    "flag_type": flag["flag_type"],
-                    "severity": flag["severity"],
-                    "description": flag["description"],
-                    "evidence": flag["evidence"],
-                }
-                for flag in analysis["risks"]
+        ).execute()
+        _insert_many("transactions", [{**row, "account_number": account_number} for row in transaction_rows])
+        _insert_many(
+            "daily_balances",
+            [
+                {"statement_id": statement_id, "balance_date": row["date"], "closing_balance": row["balance"]}
+                for row in analysis["balances"].get("daily_balances", [])
             ],
-            "ai_flagged_unusual_transaction_count": len(unusual_transaction_payload),
-        }
-    )
-    if narrative or unusual_transactions is not None:
-        report["ai_interpretations"] = {
-            "summary": narrative,
-            "unusual_transactions": unusual_transaction_payload,
-            "unusual_transactions_verified_fact": False,
-            "source": "Gemini",
-            "verified_fact": False,
-        }
-    supabase.table("analysis_reports").insert(
-        {"statement_id": statement_id, "report": report, "model_name": settings.gemini_model if narrative or unusual_transactions is not None else None}
-    ).execute()
+        )
+        _insert_many(
+            "monthly_metrics",
+            [
+                {
+                    "statement_id": statement_id,
+                    "month": f'{item["month"]}-01',
+                    "monthly_amb": item["amb"],
+                    "days_observed": item["days_observed"],
+                    "days_in_month": item["days_in_month"],
+                    "is_partial_period": item["is_partial_period"],
+                }
+                for item in analysis["balances"].get("monthly_amb", [])
+            ],
+        )
+        _insert_many(
+            "income_sources",
+            [
+                {
+                    "statement_id": statement_id,
+                    "source_type": source["source_type"],
+                    "description_key": source["description_key"],
+                    "average_amount": source["average_amount"],
+                    "confidence": source["consistency_ratio"],
+                    "evidence": source,
+                }
+                for source in analysis["income"]["recurring_sources"]
+            ],
+        )
+        _insert_many(
+            "loan_obligations",
+            [
+                {
+                    "statement_id": statement_id,
+                    "lender_name": item["lender_name"],
+                    "estimated_monthly_emi": item["estimated_monthly_emi"],
+                    "confidence": item["confidence"],
+                    "status": "OBSERVED",
+                    "evidence": item,
+                }
+                for item in analysis["emi"]["obligations"]
+            ],
+        )
+        _insert_many("risk_flags", analysis["risks"])
+        _insert_many(
+            "low_balance_episodes",
+            [
+                {"statement_id": statement_id, "account_number": account_number, **episode}
+                for episode in analysis["low_balance_episodes"]
+            ],
+        )
+        _insert_many(
+            "unusual_transactions",
+            [
+                {
+                    "statement_id": statement_id,
+                    "transaction_id": item["transaction_id"],
+                    "severity": item["severity"],
+                    "reason": item["reason"],
+                    "confidence": item["confidence"],
+                    "source": item["source"],
+                }
+                for item in ai_assistance.get("unusual_transactions", [])
+            ],
+        )
+        supabase.table("credit_assessments").insert(
+            {
+                "statement_id": statement_id,
+                "account_number": account_number,
+                "status": credit_assessment["status"],
+                "risk_tier": credit_assessment.get("risk_tier"),
+                "score": credit_assessment.get("score"),
+                "basis": credit_assessment.get("basis"),
+                "factors": credit_assessment.get("factors", []),
+                "ai_conclusion_status": credit_assessment["ai_conclusion"]["status"],
+                "ai_conclusion_model": credit_assessment["ai_conclusion"].get("model"),
+                "ai_conclusion_text": credit_assessment["ai_conclusion"].get("conclusion"),
+                "ai_key_reasons": credit_assessment["ai_conclusion"].get("key_reasons", []),
+                "warnings": credit_assessment.get("warnings", []),
+            }
+        ).execute()
+        statement_count = (
+            supabase.table("bank_statements").select("id", count="exact").eq("account_number", account_number).execute()
+        )
+        supabase.table("accounts").update(
+            {
+                "last_statement_at": datetime.now(timezone.utc).isoformat(),
+                "total_statements": statement_count.count or 1,
+                "latest_risk_tier": credit_assessment.get("risk_tier"),
+                "latest_credit_score": credit_assessment.get("score"),
+            }
+        ).eq("account_number", account_number).execute()
+    except APIError as exc:
+        logger.exception("Failed to persist statement %s for account %s", statement_id, account_number)
+        raise HTTPException(status_code=502, detail="Analysis succeeded but saving it to the database failed") from exc
 
 
 @app.get("/health")
@@ -311,26 +282,20 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/api/config")
-def public_config():
-    return {
-        "supabase_url": settings.supabase_url,
-        "supabase_anon_key": settings.supabase_anon_key,
-    }
-
-
 @app.get("/", include_in_schema=False)
 def dashboard():
     return FileResponse(Path(__file__).resolve().parents[2] / "frontend" / "index.html")
 
 
-@app.post("/api/v1/analyze")
-async def analyze_uploaded_statement(file: UploadFile = File(...)):
-    filename = file.filename or ""
-    extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if extension not in {"csv", "xlsx", "pdf"}:
-        raise HTTPException(status_code=415, detail="Choose a CSV, Excel (.xlsx), or PDF statement")
+@app.get("/admin", include_in_schema=False)
+def admin_console():
+    return FileResponse(Path(__file__).resolve().parents[2] / "frontend" / "admin.html")
 
+
+@app.post("/api/v1/analyze")
+async def analyze_uploaded_statement(account_number: str = Form(...), file: UploadFile = File(...)):
+    account_number = _normalize_account_number(account_number)
+    filename = file.filename or ""
     content = await file.read(settings.max_upload_bytes + 1)
     _validate_upload(filename, file.content_type or "application/octet-stream", content)
     try:
@@ -498,8 +463,11 @@ async def analyze_uploaded_statement(file: UploadFile = File(...)):
         else:
             ai_assistance["short_report_status"] = "FAILED"
 
+    _persist_statement(account_number, statement_id, filename, transaction_rows, analysis, foir, credit_assessment, ai_assistance)
+
     return {
         "statement_id": statement_id,
+        "account_number": account_number,
         "filename": filename,
         "transaction_count": len(transaction_rows),
         "summary": {
@@ -511,6 +479,7 @@ async def analyze_uploaded_statement(file: UploadFile = File(...)):
             "observed_monthly_emi": analysis["emi"]["estimated_monthly_emi"],
             "observed_foir_percent": foir["observed_foir_percent"],
             "risk_flag_count": len(analysis["risks"]),
+            "low_balance_episode_count": len(analysis["low_balance_episodes"]),
             "ai_unusual_transaction_count": len(ai_assistance["unusual_transactions"]),
             "risk_tier": credit_assessment["risk_tier"],
         },
@@ -523,228 +492,65 @@ async def analyze_uploaded_statement(file: UploadFile = File(...)):
             "balance_data_status": analysis["balances"]["status"],
             "foir": foir,
             "risk_flags": analysis["risks"],
+            "low_balance_episodes": analysis["low_balance_episodes"],
         },
         "warnings": [
             *analysis["balances"]["warnings"],
             *analysis["income"]["warnings"],
             *analysis["emi"]["warnings"],
-            "Results are based only on this statement. The uploaded file is not saved by this local upload flow.",
+            f"Saved under account {account_number}. Upload again with the same account number to add another statement.",
         ],
         "transactions": transaction_rows,
     }
 
 
-@app.post("/api/v1/statements/upload", status_code=201)
-async def upload_statement(
-    file: UploadFile = File(...),
-    user: AuthenticatedUser = Depends(require_user),
-):
-    content = await file.read(settings.max_upload_bytes + 1)
-    filename = file.filename or ""
-    _validate_upload(filename, file.content_type or "application/octet-stream", content)
-    statement_id = str(uuid4())
-    object_path = f"{user.id}/{statement_id}/{filename.replace('/', '_').replace(chr(92), '_')}"
-    supabase = get_supabase()
-    supabase.table("bank_statements").insert(
-        {
-            "id": statement_id,
-            "user_id": user.id,
-            "original_filename": filename,
-            "storage_path": object_path,
-            "status": "PENDING",
-        }
-    ).execute()
-    supabase.table("bank_statements").update({"status": "PROCESSING"}).eq("id", statement_id).eq("user_id", user.id).execute()
-    try:
-        supabase.storage.from_(settings.supabase_storage_bucket).upload(
-            object_path,
-            content,
-            {"content-type": file.content_type or "application/octet-stream", "upsert": "false"},
-        )
-        pages = extract_document(filename, content)
-        transactions = parse_statement(filename, content, pages)
-        if not transactions:
-            raise ValueError("No supported transaction rows could be extracted from this document")
-        classifications = await GeminiService().classify([row["description"] for row in transactions])
-        if classifications:
-            classified_at = datetime.now(timezone.utc).isoformat()
-            for result in classifications:
-                row = transactions[result.index]
-                row["category"] = result.category
-                row["counterparty"] = result.counterparty
-                row["classification_confidence"] = result.confidence
-                row["classification_source"] = "GEMINI"
-                row["classification_model"] = settings.gemini_model
-                row["classification_at"] = classified_at
-        transaction_rows = [
-            {"id": str(uuid4()), "statement_id": statement_id, **row}
-            for row in transactions
-        ]
-        _insert_many("statement_pages", [
-            {"statement_id": statement_id, "page_number": page.page_number, "extracted_text": page.text, "extraction_method": page.method}
-            for page in pages
-        ])
-        _insert_many("transactions", transaction_rows)
-        analysis = await _build_analysis(statement_id, transaction_rows)
-        await _persist_analysis(statement_id, filename, transaction_rows, analysis)
-        supabase.table("bank_statements").update(
-            {
-                "status": "COMPLETED",
-                "processed_at": datetime.now(timezone.utc).isoformat(),
-                "transaction_count": len(transaction_rows),
-                "analysis_period_start": transaction_rows[0]["transaction_date"],
-                "analysis_period_end": transaction_rows[-1]["transaction_date"],
-            }
-        ).eq("id", statement_id).eq("user_id", user.id).execute()
-    except (ValueError, RuntimeError) as exc:
-        supabase.table("bank_statements").update(
-            {"status": "FAILED", "error_message": str(exc)}
-        ).eq("id", statement_id).eq("user_id", user.id).execute()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except (StorageException, APIError, httpx.HTTPError) as exc:
-        logger.exception("Statement processing failed for statement %s", statement_id)
-        supabase.table("bank_statements").update(
-            {"status": "FAILED", "error_message": "A storage or database operation failed"}
-        ).eq("id", statement_id).eq("user_id", user.id).execute()
-        raise HTTPException(status_code=502, detail="Statement processing could not be completed") from exc
-    return {"statement_id": statement_id, "status": "COMPLETED", "transaction_count": len(transaction_rows)}
-
-
-@app.get("/api/v1/statements")
-def list_statements(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(25, ge=1, le=100),
-    user: AuthenticatedUser = Depends(require_user),
-):
+@app.get("/api/v1/accounts")
+def list_accounts(page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
     result = (
-        get_supabase().table("bank_statements").select("*", count="exact")
-        .eq("user_id", user.id).order("created_at", desc=True)
-        .range((page - 1) * page_size, page * page_size - 1).execute()
+        get_supabase().table("accounts").select("*", count="exact")
+        .order("last_statement_at", desc=True)
+        .range((page - 1) * page_size, page * page_size - 1)
+        .execute()
     )
     return {"items": result.data or [], "page": page, "page_size": page_size, "total": result.count}
+
+
+@app.get("/api/v1/accounts/{account_number}")
+def get_account(account_number: str):
+    account_number = _normalize_account_number(account_number)
+    account = get_account_or_404(account_number)
+    statements = (
+        get_supabase().table("bank_statements").select("*")
+        .eq("account_number", account_number)
+        .order("uploaded_at", desc=True)
+        .execute()
+    )
+    return {"account": account, "statements": statements.data or []}
 
 
 @app.get("/api/v1/statements/{statement_id}")
-def get_statement(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    return statement_for_user(statement_id, user.id)
+def get_statement_detail(statement_id: str):
+    statement = get_statement_or_404(statement_id)
+    supabase = get_supabase()
 
+    def rows(table: str, order: str | None = None) -> list[dict]:
+        query = supabase.table(table).select("*").eq("statement_id", statement_id)
+        if order:
+            query = query.order(order)
+        return query.execute().data or []
 
-@app.get("/api/v1/statements/{statement_id}/status")
-def get_status(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement = statement_for_user(statement_id, user.id)
-    return {"statement_id": statement_id, "status": statement["status"], "error_message": statement.get("error_message")}
-
-
-@app.get("/api/v1/statements/{statement_id}/transactions")
-def list_transactions(
-    statement_id: str,
-    page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
-    start_date: date | None = None,
-    end_date: date | None = None,
-    transaction_type: str | None = Query(None, pattern="^(DEBIT|CREDIT|UNKNOWN)$"),
-    category: str | None = None,
-    min_confidence: float | None = Query(None, ge=0, le=1),
-    search: str | None = Query(None, max_length=100),
-    user: AuthenticatedUser = Depends(require_user),
-):
-    statement_for_user(statement_id, user.id)
-    if start_date and end_date and end_date < start_date:
-        raise HTTPException(status_code=422, detail="end_date must be on or after start_date")
-    query = get_supabase().table("transactions").select("*", count="exact").eq("statement_id", statement_id)
-    if start_date:
-        query = query.gte("transaction_date", start_date)
-    if end_date:
-        query = query.lte("transaction_date", end_date)
-    if transaction_type:
-        query = query.eq("transaction_type", transaction_type)
-    if category:
-        query = query.eq("category", category)
-    if min_confidence is not None:
-        query = query.gte("classification_confidence", min_confidence)
-    if search:
-        query = query.ilike("description", f"%{search}%")
-    result = query.order("transaction_date", desc=True).range((page - 1) * page_size, page * page_size - 1).execute()
-    return {"items": result.data or [], "page": page, "page_size": page_size, "total": result.count}
-
-
-@app.patch("/api/v1/statements/{statement_id}/transactions/{transaction_id}")
-def correct_transaction_category(
-    statement_id: str,
-    transaction_id: str,
-    body: CategoryCorrection,
-    user: AuthenticatedUser = Depends(require_user),
-):
-    statement_for_user(statement_id, user.id)
-    result = (
-        get_supabase().table("transactions")
-        .update(
-            {
-                "category": body.category.strip().upper(),
-                "subcategory": body.subcategory.strip() if body.subcategory else None,
-                "classification_source": "MANUAL",
-                "classification_confidence": None,
-                "classification_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        .eq("id", transaction_id)
-        .eq("statement_id", statement_id)
-        .select("*")
-        .execute()
+    credit_assessment = (
+        supabase.table("credit_assessments").select("*").eq("statement_id", statement_id).maybe_single().execute()
     )
-    if not result.data:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    return result.data[0]
-
-
-@app.get("/api/v1/statements/{statement_id}/amb")
-def get_amb(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    return calculate_balances(get_transactions(statement_id), Decimal(str(settings.low_balance_threshold)))
-
-
-@app.get("/api/v1/statements/{statement_id}/income")
-def get_income(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    return analyze_income(get_transactions(statement_id))
-
-
-@app.get("/api/v1/statements/{statement_id}/emi")
-def get_emi(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    return detect_emis(get_transactions(statement_id))
-
-
-@app.post("/api/v1/statements/{statement_id}/foir")
-def get_foir(statement_id: str, body: FoirRequest, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    transactions = get_transactions(statement_id)
-    income = analyze_income(transactions).get("recurring_monthly_income")
-    emi = detect_emis(transactions).get("estimated_monthly_emi") or "0"
-    try:
-        return calculate_foir(income, emi, body.proposed_emi)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
-@app.get("/api/v1/statements/{statement_id}/risk")
-def get_risks(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    result = get_supabase().table("risk_flags").select("*").eq("statement_id", statement_id).order("created_at").execute()
-    return {"items": result.data or []}
-
-
-@app.get("/api/v1/statements/{statement_id}/report")
-def get_report(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement_for_user(statement_id, user.id)
-    result = get_supabase().table("analysis_reports").select("report,created_at").eq("statement_id", statement_id).order("created_at", desc=True).limit(1).execute()
-    if not result.data:
-        raise HTTPException(status_code=404, detail="Analysis report is not available")
-    return result.data[0]["report"]
-
-
-@app.delete("/api/v1/statements/{statement_id}", status_code=204)
-def delete_statement(statement_id: str, user: AuthenticatedUser = Depends(require_user)):
-    statement = statement_for_user(statement_id, user.id)
-    get_supabase().storage.from_(settings.supabase_storage_bucket).remove([statement["storage_path"]])
-    get_supabase().table("bank_statements").delete().eq("id", statement_id).eq("user_id", user.id).execute()
+    return {
+        "statement": statement,
+        "transactions": rows("transactions", "transaction_date"),
+        "risk_flags": rows("risk_flags"),
+        "unusual_transactions": rows("unusual_transactions"),
+        "income_sources": rows("income_sources"),
+        "loan_obligations": rows("loan_obligations"),
+        "daily_balances": rows("daily_balances", "balance_date"),
+        "monthly_metrics": rows("monthly_metrics", "month"),
+        "low_balance_episodes": rows("low_balance_episodes", "start_date"),
+        "credit_assessment": credit_assessment.data,
+    }
