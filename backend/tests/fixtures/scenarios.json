@@ -1,0 +1,73 @@
+{
+  "regular_salary": {
+    "transactions": [
+      {"date": "2025-01-01", "description": "SALARY ACME", "credit": "50000"},
+      {"date": "2025-02-01", "description": "SALARY ACME", "credit": "50000"},
+      {"date": "2025-03-01", "description": "SALARY ACME", "credit": "50000"}
+    ],
+    "expected_monthly_income": "50000"
+  },
+  "irregular_income": {
+    "transactions": [
+      {"date": "2025-01-03", "description": "CLIENT PAYMENT", "credit": "40000"},
+      {"date": "2025-02-12", "description": "CLIENT PAYMENT", "credit": "90000"}
+    ],
+    "expected_monthly_income": null
+  },
+  "multiple_emis": {
+    "transactions": [
+      {"date": "2025-01-05", "description": "HOME LOAN EMI BANK A", "debit": "15000"},
+      {"date": "2025-02-05", "description": "HOME LOAN EMI BANK A", "debit": "15000"},
+      {"date": "2025-01-10", "description": "CAR LOAN EMI BANK B", "debit": "8000"},
+      {"date": "2025-02-10", "description": "CAR LOAN EMI BANK B", "debit": "8000"}
+    ],
+    "expected_monthly_emi": "23000"
+  },
+  "failed_emi_payment": {
+    "transactions": [
+      {"date": "2025-01-05", "description": "NACH RETURN HOME LOAN", "debit": "0"}
+    ],
+    "expected_flag": "EMI_BOUNCE"
+  },
+  "cheque_return": {
+    "transactions": [
+      {"date": "2025-01-07", "description": "CHQ RTN", "debit": "0"}
+    ],
+    "expected_flag": "CHEQUE_RETURN"
+  },
+  "sudden_large_deposit": {
+    "transactions": [
+      {"date": "2025-01-01", "description": "CREDIT", "credit": "1000"},
+      {"date": "2025-01-02", "description": "CREDIT", "credit": "1000"},
+      {"date": "2025-01-03", "description": "CREDIT", "credit": "10000"}
+    ],
+    "expected_flag": "SUDDEN_DEPOSIT"
+  },
+  "repeated_low_balances": {
+    "daily_balances": [
+      {"date": "2025-01-01", "balance": "500"},
+      {"date": "2025-01-02", "balance": "400"},
+      {"date": "2025-01-03", "balance": "300"}
+    ],
+    "expected_flag": "LOW_BALANCE"
+  },
+  "internal_transfer": {
+    "transactions": [
+      {"date": "2025-01-01", "description": "OWN ACCOUNT TRANSFER", "credit": "50000"}
+    ],
+    "expected_income": null
+  },
+  "negative_balance": {
+    "transactions": [
+      {"date": "2025-01-01", "description": "OVERDRAFT", "debit": "100", "balance": "-100"}
+    ],
+    "expected_flag": "NEGATIVE_BALANCE"
+  },
+  "missing_statement_period": {
+    "transactions": [
+      {"date": "2025-01-01", "description": "SALARY ACME", "credit": "50000"},
+      {"date": "2025-04-01", "description": "SALARY ACME", "credit": "50000"}
+    ],
+    "expected_missing_credit_months": ["2025-02", "2025-03"]
+  }
+}

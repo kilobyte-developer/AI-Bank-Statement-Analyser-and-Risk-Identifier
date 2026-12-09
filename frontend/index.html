@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bank Statement Analyzer</title>
+  <style>
+    :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#14251f;background:#f4f7f5}
+    *{box-sizing:border-box}body{margin:0}header{background:#102e27;color:#f5fbf7;padding:24px max(24px,calc((100vw - 1060px)/2))}
+    h1{font-size:22px;margin:0}.subtitle{color:#b5cfc2;margin-top:6px;font-size:14px}
+    main{max-width:1060px;margin:28px auto;padding:0 20px}.card{background:white;border:1px solid #e2eae5;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 5px 22px #1e3d2c08}
+    .upload{display:flex;align-items:center;gap:12px;flex-wrap:wrap}input,button{font:inherit;border:1px solid #d5e0d9;border-radius:8px;padding:11px 13px;background:white}
+    button{background:#176c50;color:white;border-color:#176c50;font-weight:650;cursor:pointer}button:disabled{opacity:.6;cursor:wait}
+    .hint,.notice{font-size:13px;color:#607369}.notice{min-height:22px;margin-top:12px}.error{color:#a63737}
+    .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.metric{border:1px solid #e5ece7;border-radius:10px;padding:15px}
+    .metric span{display:block;color:#687d72;font-size:12px}.metric strong{display:block;font-size:20px;margin-top:7px;overflow-wrap:anywhere}
+    h2{font-size:17px;margin:0 0 14px}h3{font-size:14px;margin:18px 0 10px}
+    .table-wrap{overflow:auto;max-height:430px}table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{text-align:left;padding:10px;border-bottom:1px solid #edf1ee;white-space:nowrap}th{position:sticky;top:0;background:#f7faf8;color:#607369}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:#344a3f;background:#f7faf8;padding:14px;border-radius:8px;max-height:350px;overflow:auto}
+    .hidden{display:none!important}.warning{padding:8px 0;color:#7a5a16;font-size:13px}
+    .result-tabs{display:flex;gap:8px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:thin}
+    .result-tabs [role=tab]{flex:0 0 auto;min-height:44px;background:#fff;color:#365749;border-color:#d5e0d9}
+    .result-tabs [role=tab][aria-selected=true]{background:#176c50;color:#fff;border-color:#176c50}
+    .result-tabs [role=tab]:focus-visible{outline:3px solid #81b99e;outline-offset:2px}
+    .ai-estimate{padding:12px 14px;border:1px solid #dcebe2;border-radius:9px;background:#f5faf7;color:#405b4e;font-size:13px;line-height:1.55}
+    .flag-list{display:grid;gap:12px}.flag{border:1px solid #e5ece7;border-radius:10px;padding:15px}
+    .flag-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .severity{border-radius:999px;padding:4px 9px;background:#edf3ef;color:#405b4e;font-size:11px;font-weight:700}
+    .severity.high{background:#fbe9e7;color:#9b3028}.severity.medium{background:#fff3d9;color:#795711}.severity.low{background:#e4f3e9;color:#1f6e42}
+    .factor-list{display:grid;gap:8px;margin:12px 0}.factor{display:flex;gap:10px;align-items:flex-start;font-size:13px;color:#52675c;line-height:1.5}
+    .factor .severity{flex:0 0 auto;margin-top:1px}.ai-conclusion{padding:12px 14px;border:1px solid #dcebe2;border-radius:9px;background:#f5faf7;color:#405b4e;font-size:13px;line-height:1.55;margin-top:12px}
+    .ai-conclusion ul{margin:8px 0 0;padding-left:20px}
+    .flag p{margin:10px 0;color:#52675c;font-size:13px;line-height:1.5}.flag details{font-size:12px;color:#607369}
+    .flag details pre{margin-bottom:0}.classification-note{margin:0 0 14px;color:#607369;font-size:13px;line-height:1.5}
+    .classification-category{font-weight:700;color:#284c3c}.classification-meaning{display:block;margin-top:4px;color:#687d72;font-size:12px;white-space:normal;min-width:190px}
+    .empty-state{padding:18px;border:1px dashed #d5e0d9;border-radius:9px;color:#607369;font-size:13px}
+    [hidden]{display:none!important}
+    @media(max-width:600px){header{padding:18px 20px}.card{padding:15px}.upload{align-items:stretch}.upload input{max-width:100%}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Bank Statement Analyzer</h1>
+    <div class="subtitle">Upload a CSV, Excel, or PDF statement to see your financial summary.</div>
+  </header>
+  <main>
+    <section class="card">
+      <form id="upload-form" class="upload">
+        <input id="file" type="file" accept=".csv,.xlsx,.pdf" required aria-label="Choose a CSV, Excel, or PDF statement">
+        <button id="analyze" type="submit">Analyze statement</button>
+      </form>
+      <div class="hint">CSV, .xlsx, and PDF files only. Your file is analyzed for this session and is not saved.</div>
+      <div id="notice" class="notice" role="status"></div>
+    </section>
+    <section id="results" class="hidden">
+      <section class="card"><h2 id="filename"></h2></section>
+      <nav id="result-tabs" class="result-tabs" role="tablist" aria-label="Statement analysis sections">
+        <button id="overview-tab" type="button" role="tab" aria-selected="true" aria-controls="overview-panel" tabindex="0">Overview</button>
+        <button id="transactions-tab" type="button" role="tab" aria-selected="false" aria-controls="transactions-panel" tabindex="-1">Transactions</button>
+        <button id="risk-flags-tab" type="button" role="tab" aria-selected="false" aria-controls="risk-flags-panel" tabindex="-1">Risk flags (0)</button>
+        <button id="gemini-tab" type="button" role="tab" aria-selected="false" aria-controls="gemini-panel" tabindex="-1">Gemini classifications (0)</button>
+      </nav>
+      <section id="overview-panel" class="tab-panel" role="tabpanel" aria-labelledby="overview-tab" tabindex="0">
+        <section class="card"><div id="metrics" class="metrics"></div></section>
+        <section class="card">
+          <h2>Credit risk assessment</h2>
+          <p class="classification-note">The risk tier and factors below are computed by fixed rules in this app, not by an LLM — evidence for a human reviewer, not a lending decision.</p>
+          <div id="credit-assessment"></div>
+        </section>
+        <section class="card">
+          <h2>Analysis details</h2>
+          <h3>Gemini short report (advisory)</h3><pre id="ai-summary"></pre>
+          <h3>Gemini average-balance estimate (unverified)</h3><div id="ai-average-balance" class="ai-estimate"></div>
+          <h3>Verified details (calculated by the app)</h3><pre id="verified-summary"></pre>
+          <h3>Income</h3><pre id="income"></pre>
+          <h3>Balance</h3><pre id="balance"></pre>
+          <h3>Observed EMI and FOIR</h3><pre id="foir"></pre>
+          <h3>Notes</h3><div id="warnings"></div>
+        </section>
+      </section>
+      <section id="transactions-panel" class="tab-panel" role="tabpanel" aria-labelledby="transactions-tab" tabindex="0" hidden>
+        <section class="card">
+          <h2>Transactions</h2>
+          <p class="classification-note">The "Gemini flag" column marks transactions Gemini separately flagged as unusual; hover a badge to see its reason, or open the Risk flags tab for the full list.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Date</th><th>Description</th><th>Debit</th><th>Credit</th><th>Balance</th><th>Category</th><th>Gemini flag</th></tr></thead>
+              <tbody id="transactions"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+      <section id="risk-flags-panel" class="tab-panel" role="tabpanel" aria-labelledby="risk-flags-tab" tabindex="0" hidden>
+        <section class="card">
+          <h2>Risk flags</h2>
+          <p class="classification-note">These are rule-based observations for review, not proof of fraud or wrongdoing. Open a flag to see the evidence used.</p>
+          <div id="risks" class="flag-list"></div>
+        </section>
+        <section class="card">
+          <h2>Gemini AI-flagged unusual transactions</h2>
+          <p class="classification-note">Advisory and unverified. Gemini independently reviewed the transactions for anything worth a second look; this list is supplementary to the rule-based risk flags above, not proof of fraud or wrongdoing.</p>
+          <p id="ai-unusual-note" class="classification-note"></p>
+          <div id="ai-unusual-transactions" class="flag-list"></div>
+        </section>
+      </section>
+      <section id="gemini-panel" class="tab-panel" role="tabpanel" aria-labelledby="gemini-tab" tabindex="0" hidden>
+        <section class="card">
+          <h2>Gemini classifications</h2>
+          <p id="classification-note" class="classification-note"></p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Statement narration</th><th>Gemini category</th><th>Counterparty</th><th>Confidence</th></tr></thead>
+              <tbody id="classifications"></tbody>
+            </table>
+          </div>
+          <div id="classification-empty" class="empty-state hidden"></div>
+        </section>
+      </section>
+    </section>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    function show(message, error = false) {
+      $("notice").textContent = message;
+      $("notice").className = error ? "notice error" : "notice";
+    }
+    function money(value) {
+      if (value === null || value === undefined) return "Unavailable";
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(Number(value));
+    }
+    function cell(value) {
+      const td = document.createElement("td");
+      td.textContent = value === null || value === undefined ? "—" : String(value);
+      return td;
+    }
+    function metric(label, value) {
+      const article = document.createElement("article");
+      article.className = "metric";
+      const name = document.createElement("span");
+      name.textContent = label;
+      const result = document.createElement("strong");
+      result.textContent = value;
+      article.append(name, result);
+      return article;
+    }
+    const categoryMeanings = {
+      INCOME: "Credits that appear to represent income.",
+      FOOD: "Food, groceries, or dining-related transactions.",
+      TRANSPORT: "Travel or transportation-related transactions.",
+      UTILITIES: "Household or communication service payments.",
+      SHOPPING: "Retail or other shopping-related transactions.",
+      HEALTH: "Healthcare or pharmacy-related transactions.",
+      LOAN_REPAYMENT: "A possible loan or EMI repayment.",
+      TRANSFER: "A transfer between accounts or to another recipient.",
+      CASH: "A cash withdrawal or deposit.",
+      OTHER: "A transaction that does not fit another category.",
+      UNKNOWN: "Gemini could not confidently match a category."
+    };
+    const riskMeanings = {
+      CHEQUE_RETURN: "A narration indicates a cheque return.",
+      EMI_BOUNCE: "A narration indicates a failed EMI or loan payment.",
+      REPEATED_FAILED_PAYMENTS: "Multiple payment-return or failure narrations were found.",
+      SUDDEN_DEPOSIT: "A credit was unusually large compared with typical credits in this statement.",
+      SUDDEN_WITHDRAWAL: "A debit was unusually large compared with typical debits in this statement.",
+      CASH_DEPOSIT_PATTERN: "A credit narration indicates a cash deposit.",
+      NEGATIVE_BALANCE: "A transaction's closing balance was below zero.",
+      RAPID_MONEY_MOVEMENT: "A large credit was followed by a similar transfer within two days.",
+      LOW_BALANCE: "Daily balances stayed below the configured threshold on multiple days."
+    };
+    function activateTab(tab, moveFocus = false) {
+      const tabs = [...$("result-tabs").querySelectorAll('[role="tab"]')];
+      for (const item of tabs) {
+        const selected = item === tab;
+        item.setAttribute("aria-selected", String(selected));
+        item.tabIndex = selected ? 0 : -1;
+        $(item.getAttribute("aria-controls")).hidden = !selected;
+      }
+      if (moveFocus) tab.focus();
+    }
+    $("result-tabs").addEventListener("click", event => {
+      const tab = event.target.closest('[role="tab"]');
+      if (tab) activateTab(tab);
+    });
+    $("result-tabs").addEventListener("keydown", event => {
+      const tabs = [...$("result-tabs").querySelectorAll('[role="tab"]')];
+      const currentIndex = tabs.indexOf(document.activeElement);
+      let nextIndex = currentIndex;
+      if (event.key === "ArrowRight") nextIndex = (currentIndex + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateTab(tabs[nextIndex], true);
+    });
+    function renderRiskFlags(flags) {
+      const container = $("risks");
+      container.replaceChildren();
+      if (!flags.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "No rule-based risk flags were detected in this statement.";
+        container.append(empty);
+        return;
+      }
+      for (const flag of flags) {
+        const article = document.createElement("article");
+        article.className = "flag";
+        const heading = document.createElement("div");
+        heading.className = "flag-heading";
+        const title = document.createElement("strong");
+        title.textContent = String(flag.flag_type || "Risk flag").replaceAll("_", " ");
+        const severity = document.createElement("span");
+        severity.className = `severity ${String(flag.severity || "").toLowerCase()}`;
+        severity.textContent = flag.severity || "Unspecified";
+        heading.append(title, severity);
+        const description = document.createElement("p");
+        description.textContent = riskMeanings[flag.flag_type] || "A configured analysis rule matched this statement.";
+        article.append(heading, description);
+        if (flag.description) {
+          const observed = document.createElement("p");
+          observed.className = "classification-note";
+          observed.textContent = `Observed detail: ${flag.description}`;
+          article.append(observed);
+        }
+        const metadata = [flag.detection_date, flag.amount === null ? null : `Amount: ${money(flag.amount)}`].filter(Boolean);
+        if (metadata.length) {
+          const meta = document.createElement("div");
+          meta.className = "classification-note";
+          meta.textContent = metadata.join(" · ");
+          article.append(meta);
+        }
+        const evidence = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "View evidence and detection rule";
+        const details = document.createElement("pre");
+        details.textContent = JSON.stringify({ evidence: flag.evidence, rule: flag.detection_rule }, null, 2);
+        evidence.append(summary, details);
+        article.append(evidence);
+        container.append(article);
+      }
+    }
+    function renderUnusualTransactions(data) {
+      const container = $("ai-unusual-transactions");
+      container.replaceChildren();
+      const items = data.ai_assistance?.unusual_transactions || [];
+      const status = data.ai_assistance?.unusual_transactions_status;
+      $("ai-unusual-note").textContent = status === "COMPLETED"
+        ? `Gemini reviewed ${data.transaction_count} transactions and flagged ${items.length} as worth a second look.`
+        : status === "FAILED"
+          ? "Gemini was available, but it could not complete this review. No AI-flagged transactions are shown."
+          : "Gemini is unavailable, so this advisory review did not run. The rule-based risk flags above still apply.";
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "Gemini did not flag any transactions as unusual.";
+        container.append(empty);
+        return;
+      }
+      for (const item of items) {
+        const article = document.createElement("article");
+        article.className = "flag";
+        const heading = document.createElement("div");
+        heading.className = "flag-heading";
+        const title = document.createElement("strong");
+        title.textContent = item.description || "Unusual transaction";
+        const severity = document.createElement("span");
+        severity.className = `severity ${String(item.severity || "").toLowerCase()}`;
+        severity.textContent = item.severity || "Unspecified";
+        heading.append(title, severity);
+        const reason = document.createElement("p");
+        reason.textContent = item.reason || "Gemini did not provide a reason.";
+        article.append(heading, reason);
+        const amount = Number(item.credit) > 0 ? `Credit: ${money(item.credit)}` : `Debit: ${money(item.debit)}`;
+        const confidence = Number(item.confidence);
+        const metadata = [item.transaction_date, amount, Number.isFinite(confidence) ? `Gemini confidence: ${Math.round(confidence * 100)}%` : null].filter(Boolean);
+        const meta = document.createElement("div");
+        meta.className = "classification-note";
+        meta.textContent = metadata.join(" · ");
+        article.append(meta);
+        container.append(article);
+      }
+    }
+    function moneyRange(profile) {
+      if (!profile || !profile.count) return "Not enough data";
+      return `${money(profile.min)} – ${money(profile.p90)} (median ${money(profile.median)})`;
+    }
+    function renderCreditAssessment(data) {
+      const container = $("credit-assessment");
+      container.replaceChildren();
+      const assessment = data.credit_assessment;
+      if (!assessment || assessment.status !== "ASSESSED") {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = assessment?.warnings?.[0] || "Not enough statement history to compute a credit-risk tier.";
+        container.append(empty);
+        return;
+      }
+      const heading = document.createElement("div");
+      heading.className = "flag-heading";
+      const title = document.createElement("strong");
+      title.textContent = assessment.risk_tier_label || "Risk tier";
+      const badge = document.createElement("span");
+      badge.className = `severity ${String(assessment.risk_tier || "").toLowerCase()}`;
+      badge.textContent = `${assessment.risk_tier} · score ${assessment.score}/100`;
+      heading.append(title, badge);
+      container.append(heading);
+      const factorList = document.createElement("div");
+      factorList.className = "factor-list";
+      for (const factor of assessment.factors || []) {
+        const row = document.createElement("div");
+        row.className = "factor";
+        const sig = document.createElement("span");
+        sig.className = `severity ${factor.signal === "NEGATIVE" ? "high" : factor.signal === "NEUTRAL" ? "medium" : "low"}`;
+        sig.textContent = factor.signal;
+        const text = document.createElement("span");
+        text.textContent = factor.detail;
+        row.append(sig, text);
+        factorList.append(row);
+      }
+      container.append(factorList);
+      const conclusion = assessment.ai_conclusion || {};
+      const aiBox = document.createElement("div");
+      aiBox.className = "ai-conclusion";
+      if (conclusion.status === "COMPLETED") {
+        aiBox.innerHTML = "";
+        const p = document.createElement("p");
+        p.style.margin = "0";
+        p.textContent = `Gemini AI conclusion (advisory, not a lending decision): ${conclusion.conclusion}`;
+        aiBox.append(p);
+        if (conclusion.key_reasons?.length) {
+          const ul = document.createElement("ul");
+          for (const reason of conclusion.key_reasons) {
+            const li = document.createElement("li");
+            li.textContent = reason;
+            ul.append(li);
+          }
+          aiBox.append(ul);
+        }
+      } else if (conclusion.status === "NOT_CONFIGURED") {
+        aiBox.textContent = "Gemini AI conclusion is not configured (set GEMINI_API_KEY on the backend to enable it). The rule-based tier and factors above are unaffected.";
+      } else if (conclusion.status === "FAILED") {
+        aiBox.textContent = "Gemini AI conclusion could not be generated this time. The rule-based tier and factors above are unaffected.";
+      } else {
+        aiBox.textContent = "Gemini AI conclusion was not generated. The rule-based tier and factors above are unaffected.";
+      }
+      container.append(aiBox);
+    }
+    function renderClassifications(data) {
+      const rows = new Map();
+      for (const row of data.transactions) {
+        if (row.classification_source === "GEMINI" && !rows.has(row.description)) rows.set(row.description, row);
+      }
+      const body = $("classifications");
+      body.replaceChildren();
+      for (const row of rows.values()) {
+        const tr = document.createElement("tr");
+        const categoryCell = document.createElement("td");
+        const category = document.createElement("span");
+        category.className = "classification-category";
+        category.textContent = row.category || "UNKNOWN";
+        const meaning = document.createElement("span");
+        meaning.className = "classification-meaning";
+        meaning.textContent = categoryMeanings[row.category] || "Gemini's suggested transaction category.";
+        categoryCell.append(category, meaning);
+        const confidence = Number(row.classification_confidence);
+        tr.append(
+          cell(row.description),
+          categoryCell,
+          cell(row.counterparty),
+          cell(Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : null)
+        );
+        body.append(tr);
+      }
+      $("classification-empty").classList.toggle("hidden", rows.size > 0);
+      if (!rows.size) {
+        $("classification-empty").textContent = data.ai_assistance?.classification_status === "FAILED"
+          ? "Gemini was available, but it could not classify these narrations. The transaction table still shows the rule-based categories."
+          : "Gemini classifications are unavailable. The transaction table still shows rule-based categories.";
+      }
+      $("classification-note").textContent = rows.size
+        ? "Each unique narration below is paired with Gemini's suggested category. Categories and counterparties are advisory; confidence is Gemini's estimate, not a probability verified by the app."
+        : "Gemini's suggested labels are optional. Financial calculations and risk flags are produced separately by the app.";
+    }
+    function showResults(data) {
+      $("filename").textContent = `${data.filename} · ${data.transaction_count} transactions`;
+      const summary = data.summary;
+      const classifications = data.transactions.filter(row => row.classification_source === "GEMINI");
+      const metrics = [
+        ["Total credits", money(summary.total_credits)],
+        ["Total debits", money(summary.total_debits)],
+        ["Average balance", money(summary.average_monthly_balance)],
+        ["Balance data", summary.balance_status],
+        ["Estimated recurring income", money(summary.recurring_monthly_income)],
+        ["Observed monthly EMI", money(summary.observed_monthly_emi)],
+        ["Observed FOIR", summary.observed_foir_percent === null ? "Unavailable" : `${Number(summary.observed_foir_percent).toFixed(1)}%`],
+        ["Normal credit range", moneyRange(data.analysis.transaction_profile?.credit)],
+        ["Normal debit range", moneyRange(data.analysis.transaction_profile?.debit)],
+        ["Credit risk tier", summary.risk_tier || "Not assessed"],
+        ["AI-flagged unusual transactions", String(summary.ai_unusual_transaction_count ?? 0)]
+      ];
+      $("metrics").replaceChildren(...metrics.map(([label, value]) => metric(label, value)));
+      $("risk-flags-tab").textContent = `Risk flags (${summary.risk_flag_count})`;
+      $("gemini-tab").textContent = `Gemini classifications (${data.ai_assistance?.unique_narrations_classified || 0})`;
+      const unusualById = new Map((data.ai_assistance?.unusual_transactions || []).map(item => [item.transaction_id, item]));
+      const body = $("transactions");
+      body.replaceChildren();
+      for (const row of data.transactions) {
+        const tr = document.createElement("tr");
+        const flag = unusualById.get(row.id);
+        const flagCell = document.createElement("td");
+        if (flag) {
+          const badge = document.createElement("span");
+          badge.className = `severity ${String(flag.severity || "").toLowerCase()}`;
+          badge.textContent = flag.severity || "FLAGGED";
+          badge.title = flag.reason || "Gemini flagged this transaction as unusual.";
+          flagCell.append(badge);
+        } else {
+          flagCell.textContent = "—";
+        }
+        tr.append(
+          cell(row.transaction_date),
+          cell(row.description),
+          cell(money(row.debit)),
+          cell(money(row.credit)),
+          cell(money(row.closing_balance)),
+          cell(row.category),
+          flagCell
+        );
+        body.append(tr);
+      }
+      $("income").textContent = JSON.stringify(data.analysis.income, null, 2);
+      $("balance").textContent = JSON.stringify(data.analysis.balances, null, 2);
+      $("foir").textContent = JSON.stringify({ emi: data.analysis.emi, foir: data.foir }, null, 2);
+      renderRiskFlags(data.analysis.risks || []);
+      renderUnusualTransactions(data);
+      renderClassifications(data);
+      renderCreditAssessment(data);
+      $("ai-summary").textContent = data.ai_assistance?.short_report
+        ? `${data.ai_assistance.short_report}\n\nAI-generated summary only. The figures below are calculated by the app.`
+        : data.ai_assistance?.status === "AVAILABLE"
+          ? "Gemini could not complete the short report. The verified analysis below is still available."
+          : "Gemini is unavailable. The financial analysis still completed using deterministic calculations.";
+      const estimate = data.ai_assistance?.average_balance_estimate;
+      $("ai-average-balance").textContent = estimate
+        ? `Gemini estimate: ${money(estimate)}, based on ${data.analysis.balances.daily_balances.length} observed daily balances. This is unverified. The app-calculated average is ${money(summary.average_monthly_balance)} (${summary.balance_status.toLowerCase()} balance data).`
+        : data.ai_assistance?.average_balance_estimate_status === "FAILED"
+          ? "Gemini could not calculate an estimate. The app-calculated average and its data-quality status remain shown above."
+          : "Gemini average-balance estimate is unavailable. The app-calculated average and its data-quality status remain shown above.";
+      $("verified-summary").textContent = JSON.stringify(data.verified_details, null, 2);
+      $("warnings").replaceChildren(...data.warnings.map(text => {
+        const paragraph = document.createElement("div");
+        paragraph.className = "warning";
+        paragraph.textContent = text;
+        return paragraph;
+      }));
+      activateTab($("overview-tab"));
+      $("results").classList.remove("hidden");
+    }
+    $("upload-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = $("file").files[0];
+      if (!file) return show("Choose a CSV, Excel, or PDF file first.", true);
+      const formData = new FormData();
+      formData.append("file", file);
+      $("analyze").disabled = true;
+      $("results").classList.add("hidden");
+      show("Analyzing statement…");
+      try {
+        const response = await fetch("/api/v1/analyze", { method: "POST", body: formData });
+        const responseText = await response.text();
+        let result = null;
+        if (responseText) {
+          try {
+            result = JSON.parse(responseText);
+          } catch {
+            if (!response.ok) {
+              const details = responseText.slice(0, 240);
+              throw new Error(`Server error (${response.status}): ${details}`);
+            }
+            throw new Error("The server returned a response the page could not read. Restart the backend and try again.");
+          }
+        }
+        if (!response.ok) throw new Error(result?.detail || `Analysis failed (${response.status})`);
+        if (!result) throw new Error("The server returned an empty response. Check the backend window for an error and restart it.");
+        showResults(result);
+        show("Analysis complete.");
+      } catch (error) {
+        show(error.message, true);
+      } finally {
+        $("analyze").disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
